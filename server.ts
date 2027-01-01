@@ -642,9 +642,18 @@ async function createServer() {
         return res.status(200).json(edgeSearch.data);
       }
       if (edgeSearch.status !== 404 && edgeSearch.status !== 0 && edgeSearch.data) {
+        const target = memorySources.find((s) => s.id === 'codef_auction');
+        const preservedMode: ConnectorMode =
+          target?.mode && target.mode !== 'ERROR' ? target.mode : 'MOCK';
+        const resolvedErrorMode: ConnectorMode =
+          edgeSearch.status === 503
+            ? 'MOCK'
+            : edgeSearch.status === 504
+            ? preservedMode
+            : ((edgeSearch.data.mode as ConnectorMode | undefined) ?? preservedMode);
         return res.status(edgeSearch.status).json({
-          mode: edgeSearch.status === 503 ? 'MOCK' : 'ERROR',
           ...edgeSearch.data,
+          mode: resolvedErrorMode,
         });
       }
 
@@ -859,11 +868,35 @@ async function createServer() {
       });
     } catch (err) {
       const rawMessage = err instanceof Error ? err.message : String(err);
-      const message =
-        rawMessage.includes('aborted due to timeout') || rawMessage.includes('Timeout')
-          ? 'CODEF 서버(oauth.codef.io) 응답 시간 초과: 프리뷰 서버 IP가 CODEF 방화벽에서 차단되었거나 Supabase Edge Function(codef-auction-search)이 아직 미배포 상태입니다.'
-          : rawMessage;
+      const isTimeout =
+        rawMessage.includes('aborted due to timeout') ||
+        rawMessage.includes('Timeout') ||
+        rawMessage.includes('ETIMEDOUT');
+      const message = isTimeout
+        ? 'CODEF 서버(oauth.codef.io) 응답 시간 초과(504): 기존 커넥터 모드는 유지됩니다.'
+        : rawMessage;
       const nowIso = new Date().toISOString();
+      const latencyMs = Math.max(1, Date.now() - startedAt);
+      const httpStatus = isTimeout ? 504 : 502;
+
+      const target = memorySources.find((s) => s.id === 'codef_auction');
+      const preservedMode: ConnectorMode =
+        target?.mode && target.mode !== 'ERROR' ? target.mode : 'MOCK';
+      // 504 타임아웃 시 external_api_sources.mode를 ERROR로 과도하게 덮어쓰지 않고 기존 mode 유지
+      const logMode: ConnectorMode = isTimeout ? preservedMode : 'ERROR';
+
+      if (target) {
+        if (!isTimeout) {
+          target.mode = 'ERROR';
+        }
+        target.last_status = isTimeout ? 'TIMEOUT' : 'FAIL';
+        target.last_http_status = httpStatus;
+        target.last_latency_ms = latencyMs;
+        target.last_error_message = message;
+        target.last_synced_at = nowIso;
+        target.updated_at = nowIso;
+      }
+
       memoryLogs.unshift({
         id: `log-codef-err-${Date.now()}`,
         source_id: 'codef_auction',
@@ -871,15 +904,44 @@ async function createServer() {
         query_key: queryKey,
         record_count: 0,
         status: 'FAIL',
-        mode: 'ERROR',
-        http_status: 504,
-        latency_ms: Math.max(1, Date.now() - startedAt),
+        mode: logMode,
+        http_status: httpStatus,
+        latency_ms: latencyMs,
         message,
         error_detail: message,
         created_at: nowIso,
       });
+      if (memoryLogs.length > 50) memoryLogs.length = 50;
 
-      return res.status(504).json({ mode: 'ERROR', error: message });
+      const sb = getServerSupabase();
+      if (sb && process.env.SUPABASE_SERVICE_ROLE_KEY) {
+        const updatePayload: Record<string, unknown> = {
+          last_status: isTimeout ? 'TIMEOUT' : 'FAIL',
+          last_http_status: httpStatus,
+          last_latency_ms: latencyMs,
+          last_error_message: message,
+          last_synced_at: nowIso,
+          updated_at: nowIso,
+        };
+        if (!isTimeout) {
+          updatePayload.mode = 'ERROR';
+        }
+        await sb.from('external_api_sources').update(updatePayload).eq('id', 'codef_auction');
+        await sb.from('api_sync_logs').insert({
+          source_id: 'codef_auction',
+          trigger_type: 'ON_DEMAND',
+          query_key: queryKey,
+          record_count: 0,
+          status: 'FAIL',
+          mode: logMode,
+          http_status: httpStatus,
+          latency_ms: latencyMs,
+          message,
+          error_detail: message,
+        });
+      }
+
+      return res.status(httpStatus).json({ mode: logMode, error: message });
     }
   });
 
@@ -895,6 +957,7 @@ async function createServer() {
       target.last_status = 'OK';
       target.last_http_status = 200;
       target.last_latency_ms = latencyMs;
+      target.last_error_message = null;
       target.updated_at = nowIso;
     }
 
@@ -912,8 +975,40 @@ async function createServer() {
       created_at: nowIso,
     };
     memoryLogs.unshift(logEntry);
+    if (memoryLogs.length > 50) memoryLogs.length = 50;
 
-    return res.json({ log: logEntry });
+    try {
+      const sb = getServerSupabase();
+      if (sb && process.env.SUPABASE_SERVICE_ROLE_KEY) {
+        await sb
+          .from('external_api_sources')
+          .update({
+            last_status: 'OK',
+            last_http_status: 200,
+            last_latency_ms: latencyMs,
+            last_error_message: null,
+            last_synced_at: nowIso,
+            updated_at: nowIso,
+          })
+          .eq('id', 'csv-json-import');
+
+        await sb.from('api_sync_logs').insert({
+          source_id: 'csv-json-import',
+          trigger_type: 'IMPORT',
+          query_key: 'manual:csv-json',
+          record_count: recordsProcessed,
+          status: 'SUCCESS',
+          mode: 'MOCK',
+          http_status: 200,
+          latency_ms: latencyMs,
+          message: logEntry.message,
+        });
+      }
+    } catch {
+      // Non-fatal if Supabase sync log write is unavailable
+    }
+
+    return res.status(200).json({ source: target ?? null, log: logEntry });
   });
 
   if (process.env.NODE_ENV !== 'production') {

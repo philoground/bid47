@@ -5,7 +5,12 @@ import {
   SEED_EXTERNAL_SOURCES,
   SEED_WATCHLIST_DEMO,
 } from '../data/seedData';
-import { isSupabaseConfigured, supabase } from '../lib/supabase';
+import {
+  configuredSupabaseAnonKey,
+  configuredSupabaseUrl,
+  isSupabaseConfigured,
+  supabase,
+} from '../lib/supabase';
 import type {
   ApiSyncLog,
   AuctionCase,
@@ -582,13 +587,61 @@ class AuctionService {
     const existing = loadDemoImportedLots();
     saveDemoImportedLots([...result.lots, ...existing]);
 
-    void fetch('/api/gateway/log-import', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ recordsProcessed: result.importedCount, latencyMs: 12 }),
-    }).catch(() => {});
+    if (configuredSupabaseUrl) {
+      // 정적 호스팅(Vercel 등)에서 불필요한 404를 피하고 서버 프록시 환경에서만 보조 기록
+      void fetch('/api/gateway/log-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recordsProcessed: result.importedCount, latencyMs: 12 }),
+      })
+        .then((resp) => {
+          if (resp.status === 404) return;
+        })
+        .catch(() => {});
+    } else {
+      void fetch('/api/gateway/log-import', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recordsProcessed: result.importedCount, latencyMs: 12 }),
+      }).catch(() => {});
+    }
 
     return result;
+  }
+
+  private getCodefEdgeUrl(): string | null {
+    return configuredSupabaseUrl
+      ? `${configuredSupabaseUrl}/functions/v1/codef-auction-search`
+      : null;
+  }
+
+  private buildEdgeFunctionHeaders(): Record<string, string> {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+    };
+    if (configuredSupabaseAnonKey) {
+      headers.apikey = configuredSupabaseAnonKey;
+      headers.Authorization = `Bearer ${configuredSupabaseAnonKey}`;
+    }
+    return headers;
+  }
+
+  async fetchExternalSources(): Promise<ExternalApiSource[]> {
+    if (!supabase) {
+      return SEED_EXTERNAL_SOURCES;
+    }
+
+    const { data, error } = await supabase
+      .from('external_api_sources')
+      .select('*')
+      .order('updated_at', { ascending: false });
+
+    if (error) throw error;
+
+    const edgeUrl = this.getCodefEdgeUrl();
+    return ((data as ExternalApiSource[] | null) ?? []).map((src) =>
+      src.id === 'codef_auction' && edgeUrl ? { ...src, gateway_path: edgeUrl } : src
+    );
   }
 
   async fetchExternalSourcesAndLogs(): Promise<{
@@ -596,33 +649,34 @@ class AuctionService {
     sources: ExternalApiSource[];
     logs: ApiSyncLog[];
   }> {
-    try {
-      const resp = await fetch('/api/gateway/sources');
-      if (resp.ok) {
-        const data = (await resp.json()) as {
-          gateway: string;
-          sources: ExternalApiSource[];
-          logs: ApiSyncLog[];
-        };
-        if (Array.isArray(data.sources) && data.sources.length > 0) {
-          return data;
-        }
-      }
-    } catch {
-      // Fallback safely to MOCK seed data if server gateway is unreachable
-    }
-
+    // Vercel 정적 배포 환경 호환을 위해 /api/gateway/sources 대신 Supabase 테이블을 직접 조회
     if (supabase) {
-      const [{ data: srcData }, { data: logData }] = await Promise.all([
-        supabase.from('external_api_sources').select('*').order('id'),
-        supabase.from('api_sync_logs').select('*').order('created_at', { ascending: false }).limit(20),
-      ]);
-      if (srcData && srcData.length > 0) {
+      try {
+        const [sources, logRes] = await Promise.all([
+          this.fetchExternalSources(),
+          supabase
+            .from('api_sync_logs')
+            .select('*')
+            .order('created_at', { ascending: false })
+            .limit(20),
+        ]);
+
+        if (sources.length > 0) {
+          const edgeUrl = this.getCodefEdgeUrl();
+          return {
+            gateway: edgeUrl ? 'supabase-edge+db' : 'supabase-read',
+            sources,
+            logs: (logRes.data as ApiSyncLog[]) ?? [],
+          };
+        }
+
         return {
-          gateway: 'supabase-read',
-          sources: srcData as ExternalApiSource[],
-          logs: (logData as ApiSyncLog[]) ?? [],
+          gateway: 'supabase-empty-fallback',
+          sources: SEED_EXTERNAL_SOURCES,
+          logs: (logRes.data as ApiSyncLog[]) ?? SEED_API_SYNC_LOGS,
         };
+      } catch {
+        // Supabase 조회 오류 시 /api/gateway/sources 호출 없이 MOCK 시드로 안전 폴백
       }
     }
 
@@ -638,25 +692,30 @@ class AuctionService {
     log: ApiSyncLog | null;
     error: string | null;
   }> {
-    // 1. CODEF 커넥터(codef_auction)는 Supabase Edge Function(codef-auction-search)을 최우선으로 직접 호출
-    if (sourceId === 'codef_auction' && supabase) {
+    const codefEdgeUrl = this.getCodefEdgeUrl();
+
+    // 1. VITE_SUPABASE_URL이 있으면 /api/gateway/*보다 먼저 ${VITE_SUPABASE_URL}/functions/v1/codef-auction-search 직접 호출
+    if (sourceId === 'codef_auction' && codefEdgeUrl) {
       const startedAt = performance.now();
       try {
-        const { data, error } = await supabase.functions.invoke('codef-auction-search', {
-          body: { action: 'ping' },
+        const resp = await fetch(codefEdgeUrl, {
+          method: 'POST',
+          headers: this.buildEdgeFunctionHeaders(),
+          body: JSON.stringify({ action: 'ping' }),
         });
         const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
         const nowIso = new Date().toISOString();
+        const payload = (await resp.json().catch(() => ({}))) as {
+          ok?: boolean;
+          mode?: ConnectorMode;
+          latencyMs?: number;
+          syncedAt?: string;
+          message?: string;
+          error?: string;
+        };
 
-        // Edge Function이 HTTP 200으로 정상 응답한 경우 /api/gateway/* 폴백을 타지 않음
-        if (!error && data) {
-          const payload = data as {
-            ok?: boolean;
-            mode?: ConnectorMode;
-            latencyMs?: number;
-            syncedAt?: string;
-            message?: string;
-          };
+        // HTTP 200 정상 응답 시 /api/gateway/ping 폴백을 타지 않음
+        if (resp.ok) {
           const resolvedMode: ConnectorMode = payload.mode ?? 'DEMO';
           const syncedAt = payload.syncedAt ?? nowIso;
           const message =
@@ -670,7 +729,7 @@ class AuctionService {
               provider: 'CODEF API (codef.io)',
               mode: resolvedMode,
               endpoint_host: resolvedMode === 'LIVE' ? 'api.codef.io' : 'development.codef.io',
-              gateway_path: '/functions/v1/codef-auction-search',
+              gateway_path: codefEdgeUrl,
               last_status: 'OK',
               last_synced_at: syncedAt,
               last_http_status: 200,
@@ -695,15 +754,10 @@ class AuctionService {
           };
         }
 
-        // Edge Function이 배포되어 있으나 404가 아닌 응답(예: 500/503)을 준 경우에도 /api/gateway/* 504 폴백을 타지 않고 원인 반환
-        const errCtx = (error as { context?: Response } | null)?.context;
-        if (errCtx && errCtx.status !== 404) {
-          const errBody = (await errCtx.json().catch(() => ({}))) as {
-            error?: string;
-            mode?: ConnectorMode;
-          };
+        // Edge Function이 배포되어 404가 아닌 응답(예: 500/503)을 준 경우 /api/gateway/* 폴백 없이 결과 반환
+        if (resp.status !== 404) {
           const errMsg = String(
-            errBody.error ?? `Edge Function 응답 오류 (HTTP ${errCtx.status})`
+            payload.error ?? `Edge Function 응답 오류 (HTTP ${resp.status})`
           );
           return {
             source: null,
@@ -713,9 +767,9 @@ class AuctionService {
               trigger_type: 'PING',
               query_key: 'ping:codef_auction',
               record_count: 0,
-              status: errCtx.status === 503 ? 'MOCK' : 'FAIL',
-              mode: errBody.mode ?? (errCtx.status === 503 ? 'MOCK' : 'ERROR'),
-              http_status: errCtx.status,
+              status: resp.status === 503 ? 'MOCK' : 'FAIL',
+              mode: payload.mode ?? (resp.status === 503 ? 'MOCK' : 'ERROR'),
+              http_status: resp.status,
               latency_ms: latencyMs,
               message: errMsg,
               error_detail: errMsg,
@@ -725,17 +779,40 @@ class AuctionService {
           };
         }
       } catch {
-        // Edge Function 미배포(404) 또는 네트워크 접근 불가 시에만 /api/gateway/ping 폴백 진행
+        // Edge Function 미배포(404) 또는 네트워크 접근 불가 시에만 아래 /api/gateway/ping 폴백 진행
       }
     }
 
-    // 2. 그 외 커넥터 또는 Edge Function 미배포(404) 시 서버 게이트웨이(/api/gateway/ping) 호출
+    // 2. 그 외 커넥터 또는 Edge Function 미배포(404) 시 서버 게이트웨이(/api/gateway/ping) 폴백
     try {
       const resp = await fetch('/api/gateway/ping', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sourceId }),
       });
+
+      // 정적 호스팅(Vercel 등)에서 /api/gateway/ping이 404를 반환하면 에러 로그를 남기지 않고 MOCK/폴백 상태만 유지
+      if (resp.status === 404) {
+        const nowIso = new Date().toISOString();
+        const seedSource = SEED_EXTERNAL_SOURCES.find((s) => s.id === sourceId) ?? null;
+        return {
+          source: seedSource
+            ? {
+                ...seedSource,
+                mode: 'MOCK',
+                last_status: seedSource.id === 'csv-json-import' ? 'OK' : 'MOCK',
+                last_synced_at: nowIso,
+                last_http_status: null,
+                last_latency_ms: null,
+                last_error_message: null,
+                updated_at: nowIso,
+              }
+            : null,
+          log: null,
+          error: null,
+        };
+      }
+
       const body = (await resp.json().catch(() => ({}))) as {
         source?: ExternalApiSource | null;
         log?: ApiSyncLog | null;
@@ -749,57 +826,84 @@ class AuctionService {
         log: body.log ?? null,
         error: String(body.error ?? `게이트웨이 응답 오류 (HTTP ${resp.status})`),
       };
-    } catch (err) {
+    } catch {
+      const nowIso = new Date().toISOString();
+      const seedSource = SEED_EXTERNAL_SOURCES.find((s) => s.id === sourceId) ?? null;
       return {
-        source: null,
+        source: seedSource
+          ? {
+              ...seedSource,
+              mode: 'MOCK',
+              last_status: 'MOCK',
+              last_synced_at: nowIso,
+              last_http_status: null,
+              last_latency_ms: null,
+              last_error_message: null,
+              updated_at: nowIso,
+            }
+          : null,
         log: null,
-        error: err instanceof Error ? err.message : '게이트웨이 연결 실패',
+        error: null,
       };
     }
   }
 
   async searchCodefCase(params: CodefCaseSearchRequest): Promise<CodefCaseSearchResponse> {
-    if (supabase) {
+    const codefEdgeUrl = this.getCodefEdgeUrl();
+
+    // 1. VITE_SUPABASE_URL이 있으면 /api/gateway/*보다 먼저 ${VITE_SUPABASE_URL}/functions/v1/codef-auction-search 직접 호출
+    if (codefEdgeUrl) {
       try {
-        const { data, error } = await supabase.functions.invoke('codef-auction-search', {
-          body: params,
+        const resp = await fetch(codefEdgeUrl, {
+          method: 'POST',
+          headers: this.buildEdgeFunctionHeaders(),
+          body: JSON.stringify(params),
         });
+        const parsed = (await resp.json().catch(() => null)) as CodefCaseSearchResponse | null;
+
         // HTTP 200 정상 응답 시 /api/gateway/codef-search 폴백을 타지 않음
-        if (!error && data) {
-          return data as CodefCaseSearchResponse;
+        if (resp.ok && parsed) {
+          return parsed;
         }
-        // 배포된 Edge Function이 404가 아닌 오류(500/503 등)를 반환한 경우 /api/gateway/* 폴백 없이 즉시 반환
-        const errCtx = (error as { context?: Response } | null)?.context;
-        if (errCtx && errCtx.status !== 404) {
-          const parsed = (await errCtx.json().catch(() => null)) as CodefCaseSearchResponse | null;
+
+        // 배포된 Edge Function이 404가 아닌 응답(500/503 등)을 반환한 경우 /api/gateway/* 폴백 없이 즉시 반환
+        if (resp.status !== 404) {
           return {
-            mode: errCtx.status === 503 ? 'MOCK' : 'ERROR',
+            mode: resp.status === 503 ? 'MOCK' : 'ERROR',
             ...(parsed ?? {}),
             error:
               parsed?.error ??
-              `Supabase Edge Function(codef-auction-search) 오류 (HTTP ${errCtx.status})`,
+              `Supabase Edge Function(codef-auction-search) 오류 (HTTP ${resp.status})`,
           };
         }
       } catch {
-        // Fall through to local server proxy gateway if Supabase Edge Function is not deployed yet (404/network)
+        // Fall through to /api/gateway/codef-search fallback only if Edge Function is 404 or unreachable
       }
     }
 
+    // 2. /api/gateway/codef-search 폴백 (404 시 에러 로그 없이 MOCK/폴백 상태 반환)
     try {
       const resp = await fetch('/api/gateway/codef-search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(params),
       });
+      if (resp.status === 404) {
+        return {
+          mode: 'MOCK',
+          error:
+            '서버 프록시(/api/gateway/codef-search) 미구성 환경입니다. Supabase Edge Function 또는 샘플(MOCK) 데이터를 이용해 주세요.',
+        };
+      }
       const json = (await resp.json().catch(() => ({}))) as CodefCaseSearchResponse;
       if (!resp.ok && !json.mode) {
         return { ...json, mode: resp.status === 503 ? 'MOCK' : 'ERROR' };
       }
       return json;
-    } catch (err) {
+    } catch {
       return {
-        mode: 'ERROR',
-        error: err instanceof Error ? err.message : 'CODEF 게이트웨이 요청 실패',
+        mode: 'MOCK',
+        error: 'CODEF 게이트웨이 연결 불가 — MOCK(샘플) 폴백 상태로 유지됩니다.',
       };
     }
   }
