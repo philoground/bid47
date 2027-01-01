@@ -181,20 +181,52 @@ export function App() {
   const handlePingSource = async (sourceId: string) => {
     setPingingSourceId(sourceId);
     try {
-      await auctionService.pingExternalSource(sourceId);
+      const result = await auctionService.pingExternalSource(sourceId);
       await refreshGatewayState();
+      if (result.source) {
+        setExternalSources((prev) => {
+          const exists = prev.some((s) => s.id === result.source!.id);
+          return exists
+            ? prev.map((s) => (s.id === result.source!.id ? result.source! : s))
+            : [result.source!, ...prev];
+        });
+      }
+      if (result.log) {
+        setSyncLogs((prev) => {
+          if (prev.some((l) => l.id === result.log!.id)) return prev;
+          return [result.log!, ...prev].slice(0, 30);
+        });
+      }
     } finally {
       setPingingSourceId(null);
     }
   };
 
   const handlePingAllSources = async () => {
+    const pingResults: Array<Awaited<ReturnType<typeof auctionService.pingExternalSource>>> = [];
     for (const src of externalSources) {
       setPingingSourceId(src.id);
-      await auctionService.pingExternalSource(src.id);
+      const result = await auctionService.pingExternalSource(src.id);
+      pingResults.push(result);
     }
     setPingingSourceId(null);
     await refreshGatewayState();
+    for (const result of pingResults) {
+      if (result.source) {
+        setExternalSources((prev) => {
+          const exists = prev.some((s) => s.id === result.source!.id);
+          return exists
+            ? prev.map((s) => (s.id === result.source!.id ? result.source! : s))
+            : [result.source!, ...prev];
+        });
+      }
+      if (result.log) {
+        setSyncLogs((prev) => {
+          if (prev.some((l) => l.id === result.log!.id)) return prev;
+          return [result.log!, ...prev].slice(0, 30);
+        });
+      }
+    }
   };
 
   return (

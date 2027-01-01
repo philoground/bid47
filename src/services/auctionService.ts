@@ -14,6 +14,7 @@ import type {
   AuctionSchedule,
   CodefCaseSearchRequest,
   CodefCaseSearchResponse,
+  ConnectorMode,
   Court,
   ExternalApiSource,
   ImportValidationResult,
@@ -637,26 +638,116 @@ class AuctionService {
     log: ApiSyncLog | null;
     error: string | null;
   }> {
-    // All external API connection tests route exclusively through the single server-side gateway (/api/gateway/ping)
-    // or Supabase Edge Function — frontend never calls external APIs or handles external API keys directly.
+    // 1. CODEF 커넥터(codef_auction)는 Supabase Edge Function(codef-auction-search)을 최우선으로 직접 호출
+    if (sourceId === 'codef_auction' && supabase) {
+      const startedAt = performance.now();
+      try {
+        const { data, error } = await supabase.functions.invoke('codef-auction-search', {
+          body: { action: 'ping' },
+        });
+        const latencyMs = Math.max(1, Math.round(performance.now() - startedAt));
+        const nowIso = new Date().toISOString();
+
+        // Edge Function이 HTTP 200으로 정상 응답한 경우 /api/gateway/* 폴백을 타지 않음
+        if (!error && data) {
+          const payload = data as {
+            ok?: boolean;
+            mode?: ConnectorMode;
+            latencyMs?: number;
+            syncedAt?: string;
+            message?: string;
+          };
+          const resolvedMode: ConnectorMode = payload.mode ?? 'DEMO';
+          const syncedAt = payload.syncedAt ?? nowIso;
+          const message =
+            payload.message ?? `Supabase Edge Function CODEF 연동 정상 (${resolvedMode})`;
+          return {
+            source: {
+              id: 'codef_auction',
+              display_name: 'CODEF 경매사건검색',
+              name: 'CODEF 경매사건검색',
+              category: 'court_auction',
+              provider: 'CODEF API (codef.io)',
+              mode: resolvedMode,
+              endpoint_host: resolvedMode === 'LIVE' ? 'api.codef.io' : 'development.codef.io',
+              gateway_path: '/functions/v1/codef-auction-search',
+              last_status: 'OK',
+              last_synced_at: syncedAt,
+              last_http_status: 200,
+              last_latency_ms: payload.latencyMs ?? latencyMs,
+              last_error_message: null,
+              updated_at: syncedAt,
+            },
+            log: {
+              id: `log-edge-ping-${Date.now()}`,
+              source_id: 'codef_auction',
+              trigger_type: 'PING',
+              query_key: 'ping:codef_auction',
+              record_count: 0,
+              status: 'SUCCESS',
+              mode: resolvedMode,
+              http_status: 200,
+              latency_ms: payload.latencyMs ?? latencyMs,
+              message,
+              created_at: syncedAt,
+            },
+            error: null,
+          };
+        }
+
+        // Edge Function이 배포되어 있으나 404가 아닌 응답(예: 500/503)을 준 경우에도 /api/gateway/* 504 폴백을 타지 않고 원인 반환
+        const errCtx = (error as { context?: Response } | null)?.context;
+        if (errCtx && errCtx.status !== 404) {
+          const errBody = (await errCtx.json().catch(() => ({}))) as {
+            error?: string;
+            mode?: ConnectorMode;
+          };
+          const errMsg = String(
+            errBody.error ?? `Edge Function 응답 오류 (HTTP ${errCtx.status})`
+          );
+          return {
+            source: null,
+            log: {
+              id: `log-edge-ping-err-${Date.now()}`,
+              source_id: 'codef_auction',
+              trigger_type: 'PING',
+              query_key: 'ping:codef_auction',
+              record_count: 0,
+              status: errCtx.status === 503 ? 'MOCK' : 'FAIL',
+              mode: errBody.mode ?? (errCtx.status === 503 ? 'MOCK' : 'ERROR'),
+              http_status: errCtx.status,
+              latency_ms: latencyMs,
+              message: errMsg,
+              error_detail: errMsg,
+              created_at: nowIso,
+            },
+            error: errMsg,
+          };
+        }
+      } catch {
+        // Edge Function 미배포(404) 또는 네트워크 접근 불가 시에만 /api/gateway/ping 폴백 진행
+      }
+    }
+
+    // 2. 그 외 커넥터 또는 Edge Function 미배포(404) 시 서버 게이트웨이(/api/gateway/ping) 호출
     try {
       const resp = await fetch('/api/gateway/ping', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ sourceId }),
       });
+      const body = (await resp.json().catch(() => ({}))) as {
+        source?: ExternalApiSource | null;
+        log?: ApiSyncLog | null;
+        error?: string;
+      };
       if (resp.ok) {
-        const data = (await resp.json()) as {
-          source: ExternalApiSource | null;
-          log: ApiSyncLog | null;
-        };
-        return { source: data.source, log: data.log, error: null };
+        return { source: body.source ?? null, log: body.log ?? null, error: null };
       }
-      const errBody = await resp.json().catch(() => ({}));
       return {
-        source: null,
-        log: null,
-        error: String(errBody.error ?? `게이트웨이 응답 오류 (HTTP ${resp.status})`),
+        source: body.source ?? null,
+        log: body.log ?? null,
+        error: String(body.error ?? `게이트웨이 응답 오류 (HTTP ${resp.status})`),
       };
     } catch (err) {
       return {
@@ -673,19 +764,24 @@ class AuctionService {
         const { data, error } = await supabase.functions.invoke('codef-auction-search', {
           body: params,
         });
+        // HTTP 200 정상 응답 시 /api/gateway/codef-search 폴백을 타지 않음
         if (!error && data) {
           return data as CodefCaseSearchResponse;
         }
-        // If Edge Function is deployed and returned a structured JSON error (e.g. 503 missing secrets / 500), surface it
+        // 배포된 Edge Function이 404가 아닌 오류(500/503 등)를 반환한 경우 /api/gateway/* 폴백 없이 즉시 반환
         const errCtx = (error as { context?: Response } | null)?.context;
         if (errCtx && errCtx.status !== 404) {
           const parsed = (await errCtx.json().catch(() => null)) as CodefCaseSearchResponse | null;
-          if (parsed && (parsed.error || parsed.mode)) {
-            return { mode: 'ERROR', ...parsed };
-          }
+          return {
+            mode: errCtx.status === 503 ? 'MOCK' : 'ERROR',
+            ...(parsed ?? {}),
+            error:
+              parsed?.error ??
+              `Supabase Edge Function(codef-auction-search) 오류 (HTTP ${errCtx.status})`,
+          };
         }
       } catch {
-        // Fall through to local server proxy gateway if Supabase Edge Function is not deployed yet
+        // Fall through to local server proxy gateway if Supabase Edge Function is not deployed yet (404/network)
       }
     }
 

@@ -304,7 +304,7 @@ async function invokeSupabaseCodefEdge(payload: Record<string, unknown>): Promis
         'Content-Type': 'application/json',
       },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(12000),
+      signal: AbortSignal.timeout(30000),
     });
     const text = await resp.text();
     let parsed: Record<string, unknown> | null = null;
@@ -366,7 +366,8 @@ async function createServer() {
     const dataGoKrKey = (process.env.DATA_GO_KR_SERVICE_KEY ?? '').trim();
     const courtFeedKey = (process.env.COURT_FEED_API_KEY ?? '').trim();
 
-    let nextMode: ConnectorMode = 'MOCK';
+    let nextMode: ConnectorMode = target?.mode ?? 'MOCK';
+    let shouldUpdateMode = true;
     let httpStatus: number | null = 200;
     let statusLabel = 'MOCK';
     let logStatus: 'SUCCESS' | 'FAIL' | 'MOCK' = 'MOCK';
@@ -390,6 +391,16 @@ async function createServer() {
           logStatus = 'MOCK';
           message = 'Supabase Edge Function 배포됨 · CODEF_CLIENT_ID / CODEF_CLIENT_SECRET 시크릿 설정 필요 (MOCK 유지)';
           errorMessage = message;
+        } else if (edgePing.status !== 404 && edgePing.status !== 0) {
+          // Edge Function이 응답했으나 오류(예: 500)를 반환한 경우 504 로컬 폴백을 타지 않고 원인 전달
+          httpStatus = edgePing.status;
+          statusLabel = 'FAIL';
+          logStatus = 'FAIL';
+          shouldUpdateMode = false;
+          message = String(
+            edgePing.data?.error ?? `Supabase Edge Function 오류 응답 (HTTP ${edgePing.status})`
+          );
+          errorMessage = message;
         } else if (codefClientId && codefClientSecret) {
           try {
             const { fromCache } = await getCodefAccessToken(codefClientId, codefClientSecret);
@@ -402,20 +413,22 @@ async function createServer() {
           } catch (directErr) {
             const rawMsg = directErr instanceof Error ? directErr.message : '연결 실패';
             if (rawMsg.includes('aborted due to timeout') || rawMsg.includes('Timeout')) {
-              nextMode = 'ERROR';
+              // 504 폴백 타임아웃 시 external_api_sources.mode를 ERROR로 덮어쓰지 않고 기존 mode 유지
+              shouldUpdateMode = false;
               httpStatus = 504;
-              statusLabel = 'FAIL';
+              statusLabel = 'TIMEOUT';
               logStatus = 'FAIL';
               message =
                 edgePing.status === 404
-                  ? '프리뷰 서버에서 oauth.codef.io 직접 연결이 차단/타임아웃되며 Supabase Edge Function(codef-auction-search)이 아직 미배포(404) 상태입니다. Edge Function을 배포해 주세요.'
-                  : 'CODEF OAuth 서버(oauth.codef.io) 연결 시간 초과 — CODEF IP 허용 목록 또는 CODEF_OAUTH_URL 릴레이 설정을 확인하세요.';
+                  ? '프리뷰 서버 폴백 타임아웃(504): Edge Function(codef-auction-search) 미배포(404) 상태입니다. 기존 모드는 유지됩니다.'
+                  : '프리뷰 서버 폴백 타임아웃(504): CODEF 서버(oauth.codef.io) 응답 시간 초과 (기존 mode 유지)';
               errorMessage = message;
             } else {
               throw directErr;
             }
           }
         } else {
+          nextMode = 'MOCK';
           message =
             edgePing.status === 404
               ? 'CODEF 시크릿 미설정 및 Edge Function(codef-auction-search) 미배포 — MOCK(샘플) 모드 유지'
@@ -472,14 +485,21 @@ async function createServer() {
         errorMessage = null;
       }
     } catch (err) {
-      nextMode = 'ERROR';
-      statusLabel = 'FAIL';
-      logStatus = 'FAIL';
-      httpStatus = 502;
       const rawMsg = err instanceof Error ? err.message : '네트워크 오류';
-      message = rawMsg.includes('aborted due to timeout')
-        ? `외부 API 응답 시간 초과 (${rawMsg}) — 방화벽·IP 제한 또는 Supabase Edge Function 경유 호출을 확인하세요`
-        : `게이트웨이 외부 호출 실패: ${rawMsg}`;
+      const isTimeout = rawMsg.includes('aborted due to timeout') || rawMsg.includes('Timeout');
+      if (isTimeout) {
+        shouldUpdateMode = false;
+        httpStatus = 504;
+        statusLabel = 'TIMEOUT';
+        logStatus = 'FAIL';
+        message = `외부 API 응답 시간 초과 (${rawMsg}) — 504 폴백 결과로 기존 mode는 유지됩니다`;
+      } else {
+        nextMode = 'ERROR';
+        statusLabel = 'FAIL';
+        logStatus = 'FAIL';
+        httpStatus = 502;
+        message = `게이트웨이 외부 호출 실패: ${rawMsg}`;
+      }
       errorMessage = message;
     }
 
@@ -487,7 +507,9 @@ async function createServer() {
     const nowIso = new Date().toISOString();
 
     if (target) {
-      target.mode = nextMode;
+      if (shouldUpdateMode) {
+        target.mode = nextMode;
+      }
       target.last_status = statusLabel;
       target.last_synced_at = nowIso;
       target.last_http_status = httpStatus;
@@ -496,6 +518,8 @@ async function createServer() {
       target.updated_at = nowIso;
     }
 
+    const loggedMode: ConnectorMode = shouldUpdateMode ? nextMode : target?.mode ?? 'MOCK';
+
     const logEntry: ApiSyncLogRecord = {
       id: `log-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
       source_id: sourceId,
@@ -503,7 +527,7 @@ async function createServer() {
       query_key: `ping:${sourceId}`,
       record_count: 0,
       status: logStatus,
-      mode: nextMode,
+      mode: loggedMode,
       http_status: httpStatus,
       latency_ms: latencyMs,
       message,
@@ -515,18 +539,20 @@ async function createServer() {
 
     const sb = getServerSupabase();
     if (sb && process.env.SUPABASE_SERVICE_ROLE_KEY) {
-      await sb
-        .from('external_api_sources')
-        .update({
-          mode: nextMode,
-          last_status: statusLabel,
-          last_synced_at: nowIso,
-          last_http_status: httpStatus,
-          last_latency_ms: latencyMs,
-          last_error_message: errorMessage,
-          updated_at: nowIso,
-        })
-        .eq('id', sourceId);
+      const updatePayload: Record<string, unknown> = {
+        last_status: statusLabel,
+        last_synced_at: nowIso,
+        last_http_status: httpStatus,
+        last_latency_ms: latencyMs,
+        last_error_message: errorMessage,
+        updated_at: nowIso,
+      };
+      // 504 폴백 결과가 external_api_sources.mode를 ERROR로 덮어쓰지 않도록 보호
+      if (shouldUpdateMode) {
+        updatePayload.mode = nextMode;
+      }
+
+      await sb.from('external_api_sources').update(updatePayload).eq('id', sourceId);
 
       await sb.from('api_sync_logs').insert({
         source_id: sourceId,
@@ -534,7 +560,7 @@ async function createServer() {
         query_key: `ping:${sourceId}`,
         record_count: 0,
         status: logStatus,
-        mode: nextMode,
+        mode: loggedMode,
         http_status: httpStatus,
         latency_ms: latencyMs,
         message,
@@ -614,6 +640,12 @@ async function createServer() {
       });
       if (edgeSearch.status === 200 && edgeSearch.data) {
         return res.status(200).json(edgeSearch.data);
+      }
+      if (edgeSearch.status !== 404 && edgeSearch.status !== 0 && edgeSearch.data) {
+        return res.status(edgeSearch.status).json({
+          mode: edgeSearch.status === 503 ? 'MOCK' : 'ERROR',
+          ...edgeSearch.data,
+        });
       }
 
       const requestBody = JSON.stringify({
