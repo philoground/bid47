@@ -1,0 +1,6 @@
+{
+  "name": "Bid47 (비드47)",
+  "description": "경매 데이터의 기준, 빠른 입찰 판단 Bid47 — 대한민국 부동산 경매 정보 조회 및 권리·시세 분석 SaaS",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
